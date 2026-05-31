@@ -11,7 +11,10 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-const CARD_SPEND_DESCRIPTION = "CARD SPEND"
+const (
+	cardSpendDescription = "CARD SPEND"
+	defaultLimit         = 5
+)
 
 type Transaction struct {
 	FirstName    string
@@ -46,7 +49,7 @@ type Spender struct {
 	LastName          string          `json:"lastName"`
 	Email             string          `json:"email"`
 	MerchantCodes     []string        `json:"merchantCodes"`
-	TotalSpendGBP     decimal.Decimal `json:"totalSpendGBP"`
+	TotalSpendGBP     decimal.Decimal `json:"totalSpendGBPRaw"`
 	FormattedSpendGBP string          `json:"formattedSpendGBP"`
 	TransactionCount  int             `json:"transactionCount"`
 	Month             string          `json:"month"`
@@ -59,24 +62,20 @@ func (s *Service) GetTopSpenders(ctx context.Context, month time.Time, limit int
 	}
 
 	if limit <= 0 {
-		limit = 5
+		limit = defaultLimit
 	}
 
 	spenders := map[string]*Spender{}
-	merchantCodesByEmail := map[string]map[string]struct{}{} // sing struct{} for de-dup
+	merchantCodesByEmail := map[string]map[string]struct{}{} // using struct{} for de-dup
 	monthKey := month.Format("2006-01")
 
-	// Iterate over all transactions and aggregate spenders
+	// Iterate over all transactions
 	for _, transaction := range transactions {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// Only CARD SPEND
-		if transaction.Description != CARD_SPEND_DESCRIPTION {
-			continue
-		}
-		// Only transactions from the given month
-		if transaction.Date.Year() != month.Year() || transaction.Date.Month() != month.Month() {
+		// CARD SPEND transactions on given month only
+		if !isCardSpendForMonth(transaction, month) {
 			continue
 		}
 
@@ -90,27 +89,11 @@ func (s *Service) GetTopSpenders(ctx context.Context, month time.Time, limit int
 		spender, ok := spenders[email]
 		if !ok {
 			// Create a new spender
-			spender = &Spender{
-				FirstName: transaction.FirstName,
-				LastName:  transaction.LastName,
-				Email:     transaction.Email,
-				Month:     monthKey,
-			}
+			spender = newSpender(transaction, monthKey)
 			spenders[email] = spender
 		}
 
-		if transaction.MerchantCode != "" {
-			merchantCodes, ok := merchantCodesByEmail[email]
-			if !ok {
-				merchantCodes = map[string]struct{}{}
-				merchantCodesByEmail[email] = merchantCodes
-			}
-			if _, ok := merchantCodes[transaction.MerchantCode]; !ok {
-				merchantCodes[transaction.MerchantCode] = struct{}{}
-				spender.MerchantCodes = append(spender.MerchantCodes, transaction.MerchantCode)
-			}
-		}
-
+		addMerchantCode(spender, merchantCodesByEmail, email, transaction.MerchantCode)
 		spender.TotalSpendGBP = spender.TotalSpendGBP.Add(spendGBP)
 		spender.TransactionCount++
 	}
@@ -121,7 +104,7 @@ func (s *Service) GetTopSpenders(ctx context.Context, month time.Time, limit int
 		results = append(results, *spender)
 	}
 
-	// Sort the spenders by spending
+	// Sort by total spend descending, then email
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].TotalSpendGBP.Equal(results[j].TotalSpendGBP) {
 			return results[i].Email < results[j].Email
@@ -130,7 +113,7 @@ func (s *Service) GetTopSpenders(ctx context.Context, month time.Time, limit int
 		return results[i].TotalSpendGBP.GreaterThan(results[j].TotalSpendGBP)
 	})
 
-	// Truncate the slice
+	// Truncate the slice to the limit
 	if len(results) > limit {
 		results = results[:limit]
 	}
@@ -142,6 +125,39 @@ func (s *Service) GetTopSpenders(ctx context.Context, month time.Time, limit int
 	}
 
 	return results, nil
+}
+
+func isCardSpendForMonth(transaction Transaction, month time.Time) bool {
+	return transaction.Description == cardSpendDescription &&
+		transaction.Date.Year() == month.Year() &&
+		transaction.Date.Month() == month.Month()
+}
+
+func newSpender(transaction Transaction, monthKey string) *Spender {
+	return &Spender{
+		FirstName: transaction.FirstName,
+		LastName:  transaction.LastName,
+		Email:     transaction.Email,
+		Month:     monthKey,
+	}
+}
+
+func addMerchantCode(spender *Spender, merchantCodesByEmail map[string]map[string]struct{}, email string, merchantCode string) {
+	if merchantCode == "" {
+		return
+	}
+
+	merchantCodes, ok := merchantCodesByEmail[email]
+	if !ok {
+		merchantCodes = map[string]struct{}{}
+		merchantCodesByEmail[email] = merchantCodes
+	}
+	if _, ok := merchantCodes[merchantCode]; ok {
+		return
+	}
+
+	merchantCodes[merchantCode] = struct{}{}
+	spender.MerchantCodes = append(spender.MerchantCodes, merchantCode)
 }
 
 func spendAmountInGBP(transaction Transaction) (decimal.Decimal, error) {
